@@ -1,0 +1,11 @@
+task_id: "REQ-001"
+objective: "Refactor auth middleware to use JWT instead of sessions"
+status: "in_progress" # idle, mapping, planning, coding, awaiting_review
+discovered_files:
+  - path: "src/middleware/auth.ts"
+    reason: "Contains the legacy session logic"
+  - path: "src/routes/user.ts"
+    reason: "Calls the auth middleware"
+completed_steps:
+  - "Identified legacy session files via AST"
+current_step: "Drafting replacement JWT logic for auth.ts"
