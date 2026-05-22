@@ -4,213 +4,337 @@ import * as fs from 'fs';
 import * as path from 'path';
 import inquirer from 'inquirer';
 import yaml from 'yaml';
+import chalk from 'chalk';
 
-// 1. Connect to your local MTP llama.cpp server
+console.log(chalk.cyan("======================================="));
+console.log(chalk.cyan("🤖 Starting Qwen-MTP Agent Orchestrator"));
+console.log(chalk.cyan("=======================================\n"));
+
+// Robust client pointing directly to local loopback
 const ai = new OpenAI({
-    baseURL: 'http://localhost:8080/v1',
-    apiKey: 'local-mtp', // llama.cpp doesn't require a real key
+  baseURL: 'http://127.0.0.1:8080/v1',
+  apiKey: 'local-mtp',
 });
 
 const TARGET_REPO = process.argv[2] || process.cwd();
 const STATE_FILE = path.join(TARGET_REPO, '.agent_state.yml');
 
-// 2. State Management Functions (3.B)
+console.log(chalk.dim(`📂 Target Repo: ${TARGET_REPO}`));
+
+// Centralized LLM Query Wrapper to handle connection interruptions gracefully
+async function queryLLM(prompt: string, systemPrompt: string, temperature: number): Promise<string> {
+  try {
+    const response = await ai.chat.completions.create({
+      model: 'unsloth/Qwen3.6-27B-MTP-GGUF',
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt }
+      ],
+      temperature: temperature,
+    });
+    return response.choices[0].message.content || "";
+  } catch (error: any) {
+    console.error(chalk.bold.red(`\n🚨 Connection to llama.cpp failed!`));
+    console.error(chalk.red(`Error: ${error.message}`));
+    console.error(chalk.yellow(`\nEnsure your local llama-server is running at http://127.0.0.1:8080`));
+    console.error(chalk.dim(`Check your terminal execution history for your M5 Pro launch configuration.\n`));
+    process.exit(1);
+  }
+}
+
 function loadState() {
-    if (fs.existsSync(STATE_FILE)) {
-        return yaml.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  if (fs.existsSync(STATE_FILE)) {
+    console.log(chalk.blue(`[State] Loaded existing state file.`));
+    try {
+      return yaml.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    } catch (e) {
+      console.log(chalk.yellow(`[State Warning] Stale state file corrupted. Overwriting.`));
     }
-    return { objective: "", status: "idle", discovered_files: [], completed_steps: [], plan: "" };
+  }
+  console.log(chalk.blue(`[State] No state file found. Starting fresh.`));
+  return { objective: "", status: "idle", discovered_files: [], completed_steps: [], plan: "" };
 }
 
 function saveState(state: any) {
-    fs.writeFileSync(STATE_FILE, yaml.stringify(state));
+  fs.writeFileSync(STATE_FILE, yaml.stringify(state));
+  console.log(chalk.dim(`[State] Saved state to .agent_state.yml`));
 }
 
-// 3. Dynamic LSP / AST Graphing via ts-morph (2.B)
+// AST Extraction with robust fallback for non-TS/JS files
 function extractFileSignatures(filePath: string): string {
-    const project = new Project();
-    project.addSourceFileAtPath(filePath);
-    const sourceFile = project.getSourceFileOrThrow(filePath);
+  const fullPath = path.join(TARGET_REPO, filePath);
+  if (!fs.existsSync(fullPath)) {
+    return `--- FILE MISSING: ${filePath} ---\n`;
+  }
 
-    let signatures = `--- SIGNATURES FOR ${filePath} ---\n`;
+  const ext = path.extname(filePath).toLowerCase();
 
-    // Extract functions without their internal logic
-    sourceFile.getFunctions().forEach(f => {
-        signatures += `Function: ${f.getName()} - Params: ${f.getParameters().map(p => p.getText()).join(', ')} - Returns: ${f.getReturnType().getText()}\n`;
-    });
-
-    // Extract class structures
-    sourceFile.getClasses().forEach(c => {
-        signatures += `Class: ${c.getName()}\n`;
-        c.getMethods().forEach(m => {
-            signatures += `  Method: ${m.getName()}(...) => ${m.getReturnType().getText()}\n`;
-        });
-    });
-
-    return signatures;
-}
-
-// 4. Sequence 1: The Mapper (5)
-async function runMapper(objective: string, state: any) {
-    console.log(">> Mapping codebase dependencies...");
-
-    const prompt = `You are a Codebase Mapper. 
-    Objective: ${objective}
-    State: ${yaml.stringify(state)}
-    List the exact file paths we need to analyze to achieve this. Return ONLY a JSON array of strings.`;
-
-    const response = await ai.chat.completions.create({
-        model: 'unsloth/Qwen3.6-27B-MTP-GGUF',
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.1, // Low temp for deterministic routing
-    });
-
+  // Non-JS/TS files should not run through AST parsers
+  if (!['.ts', '.tsx', '.js', '.jsx'].includes(ext)) {
+    console.log(chalk.dim(`[AST Fallback] Reading structure for asset: ${filePath}`));
     try {
-        const files = JSON.parse(response.choices[0].message.content || "[]");
-        state.discovered_files = files.map((f: string) => ({ path: f, reason: "Mapped for editing" }));
-        state.status = "planning";
-        saveState(state);
+      const content = fs.readFileSync(fullPath, 'utf8');
+      const lines = content.split('\n');
+      return `--- PREVIEW FOR ${filePath} ---\n${lines.slice(0, 50).join('\n')}\n${lines.length > 50 ? '... [truncated] ...' : ''}\n`;
     } catch (e) {
-        console.error("Failed to parse Mapper output. Retrying...");
+      return `--- READ ERROR FOR ${filePath} ---\n`;
     }
-}
+  }
 
-// 5. Sequence 2: The Planner
-async function runPlanner(state: any) {
-    console.log(">> Drafting architecture plan...");
+  console.log(chalk.dim(`[AST] Parsing structure: ${filePath}`));
+  try {
+    const project = new Project();
+    project.addSourceFileAtPath(fullPath);
+    const sourceFile = project.getSourceFileOrThrow(fullPath);
 
-    // Build context using our TS-Morph AST extractor to save tokens
-    let astContext = "";
-    for (const file of state.discovered_files) {
-        const fullPath = path.join(TARGET_REPO, file.path);
-        if (fs.existsSync(fullPath)) {
-            astContext += extractFileSignatures(fullPath) + "\n";
-        }
+    let signatures = `--- AST STRUCTURE FOR ${filePath} ---\n`;
+    sourceFile.getFunctions().forEach(f => {
+      signatures += `Function: ${f.getName() || 'anonymous'} - Params: ${f.getParameters().map(p => p.getText()).join(', ')} - Returns: ${f.getReturnType().getText()}\n`;
+    });
+    sourceFile.getClasses().forEach(c => {
+      signatures += `Class: ${c.getName() || 'AnonymousClass'}\n`;
+      c.getMethods().forEach(m => {
+        signatures += `  Method: ${m.getName()}(...) => ${m.getReturnType().getText()}\n`;
+      });
+    });
+    return signatures;
+  } catch (error: any) {
+    console.log(chalk.yellow(`[AST Warning] AST parse failed for ${filePath}. Falling back to text-preview.`));
+    try {
+      const content = fs.readFileSync(fullPath, 'utf8');
+      return `--- PLAIN-TEXT PREVIEW FOR ${filePath} ---\n${content.slice(0, 1500)}\n`;
+    } catch {
+      return `--- AST PARSE FAILED FOR ${filePath} ---\n`;
     }
-
-    const prompt = `You are an Architecture Planner.
-    AST Context:\n${astContext}
-    Objective: ${state.objective}
-    Create a step-by-step technical plan to achieve the objective.`;
-
-    const response = await ai.chat.completions.create({
-        model: 'unsloth/Qwen3.6-27B-MTP-GGUF',
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.3,
-    });
-
-    state.plan = response.choices[0].message.content;
-    state.status = "coding";
-    saveState(state);
+  }
 }
 
-// 6. Sequence 3: The Coder (Outputting SEARCH/REPLACE blocks)
-async function runCoder(state: any, fileToEdit: string) {
-    console.log(`>> Coding file: ${fileToEdit}`);
-
-    const fullPath = path.join(TARGET_REPO, fileToEdit);
-    const fileContent = fs.readFileSync(fullPath, 'utf8');
-
-    const prompt = `You are an Expert Coder. 
-    Plan: ${state.plan}
-    File: ${fileToEdit}
-    Content:\n${fileContent}\n
-    Output your changes strictly using this format:
-    <<<< SEARCH
-    [exact code to replace]
-    ====
-    [new code]
-    >>>> REPLACE`;
-
-    const response = await ai.chat.completions.create({
-        model: 'unsloth/Qwen3.6-27B-MTP-GGUF',
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.2, // Need high strictness for syntax formatting
-    });
-
-    return response.choices[0].message.content;
-}
-
-// Actual File Editing Logic
+// Normalized line-ending and fuzzy Search & Replace block processor
 function applySearchReplace(filePath: string, llmOutput: string): boolean {
-    const fullPath = path.join(TARGET_REPO, filePath);
-    let fileContent = fs.readFileSync(fullPath, 'utf8');
-
-    // Regex to capture the exact strings between the tags
-    const blockRegex = /<<<< SEARCH\n([\s\S]*?)\n?====\n([\s\S]*?)\n?>>>> REPLACE/g;
-    let match;
-    let changesMade = false;
-
-    while ((match = blockRegex.exec(llmOutput)) !== null) {
-        const searchBlock = match[1];
-        const replaceBlock = match[2];
-
-        // Ensure the exact search block exists in the original file
-        if (fileContent.includes(searchBlock)) {
-            fileContent = fileContent.replace(searchBlock, replaceBlock);
-            changesMade = true;
-        } else {
-            console.log(chalk.red(`\n[!] Search block not found in ${filePath}. The LLM hallucinated the original text.`));
-            // In a production version, you would feed this error back to the LLM
-        }
-    }
-
-    if (changesMade) {
-        fs.writeFileSync(fullPath, fileContent, 'utf8');
-        return true;
-    }
+  const fullPath = path.join(TARGET_REPO, filePath);
+  if (!fs.existsSync(fullPath)) {
+    console.log(chalk.red(`\n[!] File modification failed: ${filePath} does not exist.`));
     return false;
+  }
+
+  let fileContent = fs.readFileSync(fullPath, 'utf8');
+
+  // Normalize formatting for comparison
+  fileContent = fileContent.replace(/\r\n/g, '\n');
+  const normalizedOutput = llmOutput.replace(/\r\n/g, '\n');
+
+  // Regex accommodates spaces before or after search blocks
+  const blockRegex = /<<<<\s*SEARCH\s*\n([\s\S]*?)\n====\s*\n([\s\S]*?)\n>>>>\s*REPLACE/g;
+  let match;
+  let changesMade = false;
+
+  while ((match = blockRegex.exec(normalizedOutput)) !== null) {
+    const searchBlock = match[1];
+    const replaceBlock = match[2];
+
+    if (fileContent.includes(searchBlock)) {
+      fileContent = fileContent.replace(searchBlock, replaceBlock);
+      changesMade = true;
+    } else {
+      // Fuzzy match trial: Try trimming edge spaces
+      const trimmedSearch = searchBlock.trim();
+      if (fileContent.includes(trimmedSearch)) {
+        fileContent = fileContent.replace(trimmedSearch, replaceBlock.trim());
+        changesMade = true;
+      } else {
+        console.log(chalk.red(`\n[!] Code Application Failed: Match not found in ${filePath} for segment:`));
+        console.log(chalk.yellow(searchBlock));
+      }
+    }
+  }
+
+  if (changesMade) {
+    fs.writeFileSync(fullPath, fileContent, 'utf8');
+    return true;
+  }
+  return false;
 }
 
-// 7. Execution Loop & User Approval (4.A)
-async function main() {
-    let state = loadState();
+// Clean list extraction parsing helper
+function parseJSONList(rawText: string): string[] {
+  let cleaned = rawText.trim();
 
+  // Extract block if inside markdown brackets
+  const markdownBlockMatch = cleaned.match(/```(?:json)?([\s\S]*?)```/);
+  if (markdownBlockMatch) {
+    cleaned = markdownBlockMatch[1].trim();
+  }
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.files)) return parsed.files;
+  } catch {
+    // Regex parsing fallback if JSON syntax has trailing commas or markdown strings
+    const arrayRegexMatch = cleaned.match(/\[\s*[\s\S]*?\s*\]/);
+    if (arrayRegexMatch) {
+      try {
+        return JSON.parse(arrayRegexMatch[0]);
+      } catch {}
+    }
+  }
+
+  // Pure regex extraction fallback of path-like strings
+  const linePattern = /"([^"]+\.[a-zA-Z0-9]+)"|'([^']+\.[a-zA-Z0-9]+)'/g;
+  let match;
+  const paths: string[] = [];
+  while ((match = linePattern.exec(cleaned)) !== null) {
+    paths.push(match[1] || match[2]);
+  }
+  return [...new Set(paths)];
+}
+
+async function runMapper(objective: string, state: any) {
+  console.log(chalk.yellow(`\n>> [Phase 1] Mapping codebase dependencies...`));
+  console.log(chalk.yellow(`>> Sending Mapper prompt to llama.cpp...`));
+
+  const prompt = `You are a Codebase Mapper. 
+  Objective: ${objective}
+  State: ${yaml.stringify(state)}
+  Analyze the workspace and decide which file paths we need to inspect or edit.
+  You MUST return ONLY a JSON array of strings representing paths relative to target repository root.
+  Example output: ["src/index.ts", "package.json"]`;
+
+  const system = "You are a deterministic system utility that outputs JSON arrays. Do not write conversational prefaces.";
+  const rawResponse = await queryLLM(prompt, system, 0.1);
+
+  console.log(chalk.green(`>> Received response from llama.cpp!`));
+  const files = parseJSONList(rawResponse);
+
+  if (files.length === 0) {
+    console.log(chalk.yellow(`>> Warning: Mapper found no targeted files. Defaulting to objective mapping context.`));
+  }
+
+  console.log(chalk.cyan(`>> Target Files Selected: \n`), files);
+
+  state.discovered_files = files.map((f: string) => ({ path: f, reason: "Identified for review" }));
+  state.status = "planning";
+  saveState(state);
+}
+
+async function runPlanner(state: any) {
+  console.log(chalk.yellow(`\n>> [Phase 2] Drafting architecture plan...`));
+
+  let astContext = "";
+  for (const file of state.discovered_files) {
+    astContext += extractFileSignatures(file.path) + "\n";
+  }
+
+  const prompt = `You are an Architecture Planner.
+  AST Context:\n${astContext}
+  Objective: ${state.objective}
+  Create a step-by-step technical plan to achieve the objective. Be concise, target specific structures, and declare structural changes.`;
+
+  const system = "You are an analytical software architect. Provide clear logical execution milestones.";
+  console.log(chalk.yellow(`>> Sending Planner prompt to llama.cpp...`));
+
+  const rawResponse = await queryLLM(prompt, system, 0.3);
+
+  console.log(chalk.green(`>> Plan generated successfully.`));
+  state.plan = rawResponse;
+  state.status = "coding";
+  saveState(state);
+}
+
+async function runCoder(state: any, fileToEdit: string): Promise<string> {
+  console.log(chalk.yellow(`\n>> [Phase 3] Generating code for: ${fileToEdit}`));
+
+  const fullPath = path.join(TARGET_REPO, fileToEdit);
+  let fileContent = "";
+  try {
+    fileContent = fs.readFileSync(fullPath, 'utf8');
+  } catch {
+    console.log(chalk.yellow(`[Warning] Creating new file workspace for ${fileToEdit}`));
+  }
+
+  const prompt = `You are an Expert Coder. 
+  Plan: ${state.plan}
+  File: ${fileToEdit}
+  Content:\n${fileContent}\n
+  Output your changes strictly using the SEARCH/REPLACE format. Match existing code indentation exactly.
+  
+  <<<< SEARCH
+  [exact code to replace]
+  ====
+  [new code]
+  >>>> REPLACE`;
+
+  const system = "You write precise source edits. You never explain your changes outside of output format blocks.";
+  console.log(chalk.yellow(`>> Sending Code generation prompt to llama.cpp...`));
+
+  return await queryLLM(prompt, system, 0.2);
+}
+
+async function main() {
+  let state = loadState();
+
+  while (true) {
     if (state.status === "idle") {
-        const answers = await inquirer.prompt([{ name: 'objective', message: 'What do you want to build?' }]);
-        state.objective = answers.objective;
-        state.status = "mapping";
-        saveState(state);
+      const answers = await inquirer.prompt([{
+        name: 'objective',
+        message: chalk.magenta('What do you want to build? -> ')
+      }]);
+
+      if (!answers.objective || answers.objective.trim() === "") {
+        console.log(chalk.gray("Exiting loop. Ready for next task."));
+        break;
+      }
+
+      state.objective = answers.objective;
+      state.status = "mapping";
+      saveState(state);
     }
 
-    if (state.status === "mapping") await runMapper(state.objective, state);
-    if (state.status === "planning") await runPlanner(state);
+    if (state.status === "mapping") {
+      await runMapper(state.objective, state);
+    }
+
+    if (state.status === "planning") {
+      await runPlanner(state);
+    }
 
     if (state.status === "coding") {
+      for (const file of state.discovered_files) {
+        const changes = await runCoder(state, file.path);
+        console.log(chalk.cyan(`\nProposed Changes for ${file.path}:\n`), changes);
 
-        // Inside main() -> if (state.status === "coding")
-        if (approval.apply) {
-            // REPLACE THE PLACEHOLDER WITH THIS:
-            const success = applySearchReplace(file.path, changes);
-            if (success) {
-                console.log(chalk.green(`✔ Changes physically written to ${file.path}`));
-                state.completed_steps.push(`Edited ${file.path}`);
-            } else {
-                console.log(chalk.red(`✖ Failed to apply changes to ${file.path}`));
-            }
-        } else {
-            console.log("Changes rejected.");
+        const approval = await inquirer.prompt([
+          { type: 'confirm', name: 'apply', message: chalk.magenta(`Apply these changes to ${file.path}?`), default: false }
+        ]);
+
+        if (approval.apply && changes) {
+          const success = applySearchReplace(file.path, changes);
+          if (success) {
+            console.log(chalk.green(`✔ Changes physically written to ${file.path}`));
+            state.completed_steps.push(`Edited ${file.path}`);
+          } else {
+            console.log(chalk.red(`✖ Search-block matching failed. Edits skipped for ${file.path}`));
+          }
         }
-        for (const file of state.discovered_files) {
-            const changes = await runCoder(state, file.path);
-            console.log(`\nProposed Changes for ${file.path}:\n`, changes);
+      }
 
-            // Ask user for approval
-            const approval = await inquirer.prompt([
-                { type: 'confirm', name: 'apply', message: 'Apply these changes?', default: false }
-            ]);
-
-            if (approval.apply) {
-                // Here you parse the <<<< SEARCH ==== >>>> block and update the file
-                console.log(`Changes applied to ${file.path}`);
-                state.completed_steps.push(`Edited ${file.path}`);
-            } else {
-                console.log("Changes rejected.");
-            }
-        }
-        state.status = "idle"; // Reset for next task
-        saveState(state);
+      // Cleanly clear state file and exit state cycle
+      state.status = "idle";
+      saveState(state);
+      console.log(chalk.green("\n🎉 All tasks processed. Returning to IDLE."));
     }
+
+    if (state.status !== "idle" && state.status !== "mapping" && state.status !== "planning" && state.status !== "coding") {
+      console.log(chalk.red("Unknown state detected. Resetting loop to idle."));
+      state.status = "idle";
+      saveState(state);
+      break;
+    }
+  }
 }
 
-main();
+// CRITICAL EXPLICIT INVOCATION LAYER
+main().catch((error) => {
+  console.error(chalk.bgRed.white("\n🚨 FATAL ERROR CRASH: "), error);
+  process.exit(1);
+});
