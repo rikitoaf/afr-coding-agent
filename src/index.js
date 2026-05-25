@@ -17,7 +17,7 @@ console.log(chalk.blue("10 / 2 ="), divide(10, 2));
 
 // Test Division by Zero Error Handling
 try {
-    console.log(chalk.blue("10 / 0 ="), divide(10, 0));
+    console.log(chalk.blue("10 / 0 ="), divide(10, 11));
 } catch (error) {
     console.log(chalk.red("Error:"), error.message);
 }

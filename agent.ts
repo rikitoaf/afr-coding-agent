@@ -6,10 +6,11 @@ import inquirer from 'inquirer';
 import yaml from 'yaml';
 import chalk from 'chalk';
 
-console.log(chalk.cyan("======================================="));
-console.log(chalk.cyan("🤖 Starting Qwen-MTP Agent Orchestrator"));
-console.log(chalk.cyan("=======================================\n"));
+console.log(chalk.bold.cyan("\n================================================="));
+console.log(chalk.bold.cyan(" 🧠 QWEN-MTP ORCHESTRATOR | BLUEPRINT EDITION"));
+console.log(chalk.bold.cyan("=================================================\n"));
 
+// 1. ENVIRONMENT SETUP
 const ai = new OpenAI({
   baseURL: 'http://127.0.0.1:8080/v1',
   apiKey: 'local-mtp',
@@ -17,9 +18,17 @@ const ai = new OpenAI({
 
 const TARGET_REPO = process.argv[2] || process.cwd();
 const STATE_FILE = path.join(TARGET_REPO, '.agent_state.yml');
+const BLUEPRINTS_DIR = path.join(TARGET_REPO, '.agent_blueprints');
 
-console.log(chalk.dim(`📂 Target Repo: ${TARGET_REPO}`));
+// Ensure blueprint directory exists
+if (!fs.existsSync(BLUEPRINTS_DIR)) {
+  fs.mkdirSync(BLUEPRINTS_DIR, { recursive: true });
+}
 
+console.log(chalk.dim(`📂 Target Repository: ${TARGET_REPO}`));
+console.log(chalk.dim(`📄 Blueprint Directory: ${BLUEPRINTS_DIR}\n`));
+
+// 2. CORE UTILITIES
 async function queryLLM(prompt: string, systemPrompt: string, temperature: number): Promise<string> {
   try {
     const response = await ai.chat.completions.create({
@@ -32,31 +41,31 @@ async function queryLLM(prompt: string, systemPrompt: string, temperature: numbe
     });
     return response.choices[0].message.content || "";
   } catch (error: any) {
-    console.error(chalk.bold.red(`\n🚨 Connection to llama.cpp failed!`));
-    console.error(chalk.red(`Error: ${error.message}`));
-    console.error(chalk.yellow(`\nEnsure your local llama-server is running at http://127.0.0.1:8080`));
+    console.error(chalk.bgRed.white(`\n 🚨 CONNECTION ERROR `));
+    console.error(chalk.red(`Ensure your local llama-server is running at http://127.0.0.1:8080`));
+    console.error(chalk.dim(error.message));
     process.exit(1);
   }
 }
 
 function loadState() {
   if (fs.existsSync(STATE_FILE)) {
-    console.log(chalk.blue(`[State] Loaded existing state file.`));
     try {
-      return yaml.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      const state = yaml.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      console.log(chalk.blue(`[State] Resuming from existing task...`));
+      return state;
     } catch (e) {
-      console.log(chalk.yellow(`[State Warning] Stale state file corrupted. Overwriting.`));
+      console.log(chalk.yellow(`[State] File corrupted. Starting fresh.`));
     }
   }
-  console.log(chalk.blue(`[State] No state file found. Starting fresh.`));
-  return { objective: "", status: "idle", discovered_files: [], completed_steps: [], plan: "" };
+  return { objective: "", status: "idle", discovered_files: [], completed_steps: [], current_blueprint: "" };
 }
 
 function saveState(state: any) {
   fs.writeFileSync(STATE_FILE, yaml.stringify(state));
-  console.log(chalk.dim(`[State] Saved state to .agent_state.yml`));
 }
 
+// 3. AST CODEBASE MAPPING
 function extractFileSignatures(filePath: string): string {
   const fullPath = path.join(TARGET_REPO, filePath);
   if (!fs.existsSync(fullPath)) {
@@ -81,6 +90,15 @@ function extractFileSignatures(filePath: string): string {
     const sourceFile = project.getSourceFileOrThrow(fullPath);
 
     let signatures = `--- AST STRUCTURE FOR ${filePath} ---\n`;
+
+    // Extract Dependencies/Imports
+    const imports = sourceFile.getImportDeclarations();
+    if (imports.length > 0) {
+      signatures += `Dependencies:\n`;
+      imports.forEach(i => signatures += `  - imports from '${i.getModuleSpecifierValue()}'\n`);
+    }
+
+    // Extract Functions & Classes
     sourceFile.getFunctions().forEach(f => {
       signatures += `Function: ${f.getName() || 'anonymous'} - Params: ${f.getParameters().map(p => p.getText()).join(', ')} - Returns: ${f.getReturnType().getText()}\n`;
     });
@@ -101,63 +119,10 @@ function extractFileSignatures(filePath: string): string {
   }
 }
 
-// Extract raw text from markdown code fences
-function extractRawCode(llmOutput: string): string {
-  const match = llmOutput.match(/```(?:javascript|typescript|js|ts|json|css|markdown|html)?([\s\S]*?)```/);
-  if (match) {
-    return match[1].trim();
-  }
-  return llmOutput.trim();
-}
-
-// Native Search-and-Replace block parser
-function applySearchReplace(filePath: string, llmOutput: string): boolean {
-  const fullPath = path.join(TARGET_REPO, filePath);
-  if (!fs.existsSync(fullPath)) {
-    console.log(chalk.red(`\n[!] File modification failed: ${filePath} does not exist.`));
-    return false;
-  }
-
-  let fileContent = fs.readFileSync(fullPath, 'utf8');
-  fileContent = fileContent.replace(/\r\n/g, '\n');
-  const normalizedOutput = llmOutput.replace(/\r\n/g, '\n');
-
-  const blockRegex = /<<<<\s*SEARCH\s*\n([\s\S]*?)\n====\s*\n([\s\S]*?)\n>>>>\s*REPLACE/g;
-  let match;
-  let changesMade = false;
-
-  while ((match = blockRegex.exec(normalizedOutput)) !== null) {
-    const searchBlock = match[1];
-    const replaceBlock = match[2];
-
-    if (fileContent.includes(searchBlock)) {
-      fileContent = fileContent.replace(searchBlock, replaceBlock);
-      changesMade = true;
-    } else {
-      const trimmedSearch = searchBlock.trim();
-      if (fileContent.includes(trimmedSearch)) {
-        fileContent = fileContent.replace(trimmedSearch, replaceBlock.trim());
-        changesMade = true;
-      } else {
-        console.log(chalk.red(`\n[!] Code Application Failed: Match not found in ${filePath} for segment:`));
-        console.log(chalk.yellow(searchBlock));
-      }
-    }
-  }
-
-  if (changesMade) {
-    fs.writeFileSync(fullPath, fileContent, 'utf8');
-    return true;
-  }
-  return false;
-}
-
 function parseJSONList(rawText: string): string[] {
   let cleaned = rawText.trim();
   const markdownBlockMatch = cleaned.match(/```(?:json)?([\s\S]*?)```/);
-  if (markdownBlockMatch) {
-    cleaned = markdownBlockMatch[1].trim();
-  }
+  if (markdownBlockMatch) cleaned = markdownBlockMatch[1].trim();
 
   try {
     const parsed = JSON.parse(cleaned);
@@ -166,12 +131,9 @@ function parseJSONList(rawText: string): string[] {
   } catch {
     const arrayRegexMatch = cleaned.match(/\[\s*[\s\S]*?\s*\]/);
     if (arrayRegexMatch) {
-      try {
-        return JSON.parse(arrayRegexMatch[0]);
-      } catch {}
+      try { return JSON.parse(arrayRegexMatch[0]); } catch {}
     }
   }
-
   const linePattern = /"([^"]+\.[a-zA-Z0-9]+)"|'([^']+\.[a-zA-Z0-9]+)'/g;
   let match;
   const paths: string[] = [];
@@ -181,188 +143,210 @@ function parseJSONList(rawText: string): string[] {
   return [...new Set(paths)];
 }
 
+// 4. BLUEPRINT EXECUTION PARSER
+function executeBlueprint(blueprintPath: string, state: any): boolean {
+  const blueprintContent = fs.readFileSync(blueprintPath, 'utf8').replace(/\r\n/g, '\n');
+  let globalSuccess = true;
+
+  console.log(chalk.magenta(`\n[Parsing Blueprint Instructions...]`));
+
+  // 4a. Process BRAND NEW files
+  const newFileRegex = /<<<<\s*NEW:\s*([^\n]+)\n([\s\S]*?)>>>>\s*NEW/g;
+  let newMatch;
+  while ((newMatch = newFileRegex.exec(blueprintContent)) !== null) {
+    const filePath = newMatch[1].trim();
+    const newCode = newMatch[2].trim();
+    const fullPath = path.join(TARGET_REPO, filePath);
+
+    try {
+      const dir = path.dirname(fullPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(fullPath, newCode, 'utf8');
+      console.log(chalk.green(`  ✔ Created: ${filePath}`));
+      state.completed_steps.push(`Created ${filePath}`);
+    } catch (e: any) {
+      console.log(chalk.red(`  ✖ Failed to create ${filePath}: ${e.message}`));
+      globalSuccess = false;
+    }
+  }
+
+  // 4b. Process SEARCH/REPLACE on EXISTING files
+  const replaceRegex = /<<<<\s*SEARCH:\s*([^\n]+)\n([\s\S]*?)\n====\s*\n([\s\S]*?)\n>>>>\s*REPLACE/g;
+  let match;
+  while ((match = replaceRegex.exec(blueprintContent)) !== null) {
+    const filePath = match[1].trim();
+    const searchBlock = match[2];
+    const replaceBlock = match[3];
+    const fullPath = path.join(TARGET_REPO, filePath);
+
+    if (!fs.existsSync(fullPath)) {
+      console.log(chalk.red(`  ✖ File not found for edit: ${filePath}`));
+      globalSuccess = false;
+      continue;
+    }
+
+    let fileContent = fs.readFileSync(fullPath, 'utf8').replace(/\r\n/g, '\n');
+
+    if (fileContent.includes(searchBlock)) {
+      fileContent = fileContent.replace(searchBlock, replaceBlock);
+    } else if (fileContent.includes(searchBlock.trim())) {
+      fileContent = fileContent.replace(searchBlock.trim(), replaceBlock.trim());
+    } else {
+      console.log(chalk.red(`  ✖ Edit rejected: Search block not found in ${filePath}`));
+      globalSuccess = false;
+      continue;
+    }
+
+    fs.writeFileSync(fullPath, fileContent, 'utf8');
+    console.log(chalk.green(`  ✔ Updated: ${filePath}`));
+    state.completed_steps.push(`Edited ${filePath}`);
+  }
+
+  return globalSuccess;
+}
+
+// 5. AGENT PHASES
 async function runMapper(objective: string, state: any) {
-  console.log(chalk.yellow(`\n>> [Phase 1] Mapping codebase dependencies...`));
-  console.log(chalk.yellow(`>> Sending Mapper prompt to llama.cpp...`));
+  console.log(chalk.bgBlue.white.bold(`\n PHASE 1: MAPPING `));
+  console.log(chalk.dim(`Asking LLM to identify relevant files for the task...`));
 
   const prompt = `You are a Codebase Mapper. 
   Objective: ${objective}
-  State: ${yaml.stringify(state)}
   Analyze the workspace and decide which file paths we need to inspect or edit.
   You MUST return ONLY a JSON array of strings representing paths relative to target repository root.
   Example output: ["src/index.js", "package.json"]`;
 
-  const system = "You are a deterministic system utility that outputs JSON arrays. Do not write conversational prefaces.";
-  const rawResponse = await queryLLM(prompt, system, 0.1);
-
-  console.log(chalk.green(`>> Received response from llama.cpp!`));
+  const rawResponse = await queryLLM(prompt, "You are a deterministic utility. Return ONLY a JSON array.", 0.1);
   const files = parseJSONList(rawResponse);
 
   if (files.length === 0) {
-    console.log(chalk.yellow(`>> Warning: Mapper found no targeted files. Defaulting to objective mapping context.`));
-  }
-
-  console.log(chalk.cyan(`>> Target Files Selected: \n`), files);
-
-  state.discovered_files = files.map((f: string) => ({ path: f, reason: "Identified for review" }));
-  state.status = "planning";
-  saveState(state);
-}
-
-async function runPlanner(state: any) {
-  console.log(chalk.yellow(`\n>> [Phase 2] Drafting architecture plan...`));
-
-  let astContext = "";
-  for (const file of state.discovered_files) {
-    astContext += extractFileSignatures(file.path) + "\n";
-  }
-
-  const prompt = `You are an Architecture Planner.
-  AST Context:\n${astContext}
-  Objective: ${state.objective}
-  Create a step-by-step technical plan to achieve the objective. Be concise, target specific structures, and declare structural changes.`;
-
-  const system = "You are an analytical software architect. Provide clear logical execution milestones.";
-  console.log(chalk.yellow(`>> Sending Planner prompt to llama.cpp...`));
-
-  const rawResponse = await queryLLM(prompt, system, 0.3);
-
-  console.log(chalk.green(`>> Plan generated successfully.`));
-  state.plan = rawResponse;
-  state.status = "coding";
-  saveState(state);
-}
-
-// Sophisticated code generator that bifurcates new vs existing files
-async function runCoder(state: any, fileToEdit: string, isNewFile: boolean): Promise<string> {
-  const fullPath = path.join(TARGET_REPO, fileToEdit);
-  let fileContent = "";
-
-  if (!isNewFile) {
-    try {
-      fileContent = fs.readFileSync(fullPath, 'utf8');
-    } catch {
-      isNewFile = true;
-    }
-  }
-
-  let prompt = "";
-  let system = "";
-
-  if (isNewFile) {
-    console.log(chalk.yellow(`\n>> [Phase 3] Designing BRAND NEW file: ${fileToEdit}`));
-    prompt = `You are designing a BRAND NEW file: ${fileToEdit}.
-    Objective: ${state.objective}
-    Plan: ${state.plan}
-    
-    Generate the complete, fully implemented code for this file. 
-    Do NOT use SEARCH/REPLACE blocks. Wrap your output in a clean markdown code block.`;
-
-    system = "You are an expert coder writing fresh source modules. Output raw code wrapped in markdown blocks. No explanations.";
+    console.log(chalk.yellow(`⚠ No specific files mapped. Defaulting to general objective.`));
   } else {
-    console.log(chalk.yellow(`\n>> [Phase 3] Generating diff edits for: ${fileToEdit}`));
-    prompt = `You are modifying an existing file: ${fileToEdit}.
-    Plan: ${state.plan}
-    File Content:\n${fileContent}\n
-    
-    Output your edits strictly using the SEARCH/REPLACE format. Match indentation exactly.
-    <<<< SEARCH
-    [exact code to replace]
-    ====
-    [new code]
-    >>>> REPLACE`;
-
-    system = "You write precise source edits using SEARCH/REPLACE segments. Do not explain changes.";
+    console.log(chalk.cyan(`Files Selected:`), files);
   }
 
-  console.log(chalk.yellow(`>> Sending Code generation prompt to llama.cpp...`));
-  return await queryLLM(prompt, system, 0.2);
+  state.discovered_files = files.map((f: string) => ({ path: f }));
+  state.status = "drafting_blueprint";
+  saveState(state);
 }
 
+async function draftBlueprint(state: any, feedback: string = "") {
+  console.log(chalk.bgBlue.white.bold(`\n PHASE 2: BLUEPRINT DRAFTING `));
+  console.log(chalk.dim(`Reading AST contexts and generating plan...`));
+
+  let context = "";
+  for (const file of state.discovered_files) {
+    const fullPath = path.join(TARGET_REPO, file.path);
+    const isNewFile = !fs.existsSync(fullPath) || fs.readFileSync(fullPath, 'utf8').trim() === "";
+    context += isNewFile ? `--- FILE: ${file.path} (WILL BE CREATED) ---\n` : `--- FILE: ${file.path} ---\n${fs.readFileSync(fullPath, 'utf8')}\n`;
+  }
+
+  let prompt = `You are an Expert Agent Architect. 
+  Objective: ${state.objective}
+  Context:\n${context}\n`;
+
+  if (feedback) {
+    console.log(chalk.yellow(`Incorporating User Feedback...`));
+    prompt += `\nUSER FEEDBACK ON PREVIOUS BLUEPRINT: ${feedback}\nPlease rewrite the plan and code blocks to incorporate these edits exactly.`;
+  } else {
+    prompt += `Write a complete Markdown document containing your step-by-step logic, followed by the code changes.
+  
+  For EXISTING files, use EXACTLY:
+  <<<< SEARCH: path/to/existing_file.ext
+  [exact old code to replace]
+  ====
+  [new code]
+  >>>> REPLACE
+
+  For BRAND NEW files, use EXACTLY:
+  <<<< NEW: path/to/new_file.ext
+  [entire code for the new file]
+  >>>> NEW`;
+  }
+
+  const rawResponse = await queryLLM(prompt, "You are a master engineer. Output logic and precise code edits in a Markdown blueprint.", 0.2);
+
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const blueprintPath = path.join(BLUEPRINTS_DIR, `blueprint_${timestamp}.md`);
+  fs.writeFileSync(blueprintPath, rawResponse, 'utf8');
+
+  console.log(chalk.green(`✔ Blueprint saved to: ${blueprintPath}`));
+  state.current_blueprint = blueprintPath;
+  state.status = "reviewing_blueprint";
+  saveState(state);
+}
+
+// 6. ORCHESTRATION LOOP
 async function main() {
   let state = loadState();
 
   while (true) {
+    // ---- IDLE STATE ----
     if (state.status === "idle") {
+      console.log("\n-------------------------------------------------");
       const answers = await inquirer.prompt([{
         name: 'objective',
-        message: chalk.magenta('What do you want to build? -> ')
+        message: chalk.magenta.bold('What do you want to build? (Leave blank to exit) -> ')
       }]);
 
-      if (!answers.objective || answers.objective.trim() === "") {
-        console.log(chalk.gray("Exiting loop. Ready for next task."));
-        break;
-      }
+      if (!answers.objective || answers.objective.trim() === "") break;
 
       state.objective = answers.objective;
       state.status = "mapping";
       saveState(state);
     }
 
+    // ---- MAPPING STATE ----
     if (state.status === "mapping") {
       await runMapper(state.objective, state);
     }
 
-    if (state.status === "planning") {
-      await runPlanner(state);
+    // ---- DRAFTING STATE ----
+    if (state.status === "drafting_blueprint" || state.status === "planning") {
+      await draftBlueprint(state);
     }
 
-    if (state.status === "coding") {
-      for (const file of state.discovered_files) {
-        const fullPath = path.join(TARGET_REPO, file.path);
-        const isNewFile = !fs.existsSync(fullPath) || fs.readFileSync(fullPath, 'utf8').trim() === "";
+    // ---- REVIEW & EXECUTION STATE ----
+    if (state.status === "reviewing_blueprint") {
+      console.log(chalk.bgMagenta.white.bold(`\n ACTION REQUIRED: REVIEW BLUEPRINT `));
+      console.log(chalk.cyan(`📄 File: ${state.current_blueprint}`));
+      console.log(chalk.dim(`(Open this file in your editor. You can edit the code inside it, or write feedback anywhere in the document before returning here.)\n`));
 
-        const changes = await runCoder(state, file.path, isNewFile);
-        console.log(chalk.cyan(`\nProposed changes for ${file.path}:\n`), changes);
+      // Replaced 'list' with foolproof 'input' to avoid terminal arrow-key bugs
+      const { action } = await inquirer.prompt([{
+        type: 'input',
+        name: 'action',
+        message: chalk.magenta('Type (y) to Execute, (r) to Revise, or (n) to Abort: ')
+      }]);
 
-        const approval = await inquirer.prompt([
-          { type: 'confirm', name: 'apply', message: chalk.magenta(`Apply these changes to ${file.path}?`), default: false }
-        ]);
+      const choice = action.toLowerCase().trim();
 
-        if (approval.apply && changes) {
-          let success = false;
+      if (choice === 'y' || choice === 'yes' || choice === 'execute') {
+        console.log(chalk.bgGreen.black.bold(`\n EXECUTING CHANGES `));
+        const success = executeBlueprint(state.current_blueprint, state);
 
-          if (isNewFile) {
-            // Write whole files
-            try {
-              const dir = path.dirname(fullPath);
-              if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        if (success) console.log(chalk.green.bold("\n🎉 Codebase successfully updated!"));
+        else console.log(chalk.yellow.bold("\n⚠️ Executed with some errors. Please check the logs."));
 
-              const rawCode = extractRawCode(changes);
-              fs.writeFileSync(fullPath, rawCode, 'utf8');
-              success = true;
-            } catch (e: any) {
-              console.log(chalk.red(`Failed to write file: ${e.message}`));
-            }
-          } else {
-            // Apply diffs
-            success = applySearchReplace(file.path, changes);
-          }
+        state.status = "idle";
+        saveState(state);
 
-          if (success) {
-            console.log(chalk.green(`✔ Changes physically written to ${file.path}`));
-            state.completed_steps.push(`Edited ${file.path}`);
-          } else {
-            console.log(chalk.red(`✖ File write or replacement failed for ${file.path}`));
-          }
-        }
+      } else if (choice === 'r' || choice === 'revise') {
+        console.log(chalk.yellow(`\n>> Reading your feedback and sending back to agent...`));
+        const userEditedBlueprint = fs.readFileSync(state.current_blueprint, 'utf8');
+        await draftBlueprint(state, userEditedBlueprint);
+
+      } else {
+        console.log(chalk.gray("\nTask aborted. State reset."));
+        state.status = "idle";
+        saveState(state);
       }
-
-      state.status = "idle";
-      saveState(state);
-      console.log(chalk.green("\n🎉 All tasks processed. Returning to IDLE."));
-    }
-
-    if (state.status !== "idle" && state.status !== "mapping" && state.status !== "planning" && state.status !== "coding") {
-      console.log(chalk.red("Unknown state detected. Resetting loop to idle."));
-      state.status = "idle";
-      saveState(state);
-      break;
     }
   }
 }
 
+// 7. FATAL ERROR HANDLER
 main().catch((error) => {
-  console.error(chalk.bgRed.white("\n🚨 FATAL ERROR CRASH: "), error);
+  console.error(chalk.bgRed.white.bold("\n🚨 FATAL ERROR: "), error);
   process.exit(1);
 });
